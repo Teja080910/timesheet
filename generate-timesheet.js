@@ -1359,7 +1359,171 @@ async function getLoggedSecondsForDate(jiraClient, date) {
   return total;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Optional: temporarily reopen a Completed issue so a worklog can be logged on it.
+//
+// In the PF "Task" workflow, Jira denies "Work On Issues" while an issue is in `Completed`, so a
+// POST /worklog fails with "you do not have the permission to associate a worklog to this issue".
+// Completed only allows Cancelled / On Hold, and On Hold allows logging work, so the path is:
+//   reopen:  Completed -> On Hold
+//   restore: On Hold -> New -> In Progress -> Completed
+// Opt-in (JIRA_AUTO_REOPEN_COMPLETED=true) because it changes real issue status. Only issues that
+// are in the expected status AND assigned to the account running the script are touched, each at
+// most once per run, and they are moved back in a `finally` (also on Ctrl+C).
+// ---------------------------------------------------------------------------------------------
+function parseCsv(value, fallback) {
+  const items = String(value || '').split(',').map((item) => item.trim()).filter(Boolean);
+  return items.length > 0 ? items : fallback;
+}
+
+function isAutoReopenEnabled() {
+  return /^(1|true|yes|on)$/i.test((process.env.JIRA_AUTO_REOPEN_COMPLETED || '').trim());
+}
+
+function getReopenConfig() {
+  return {
+    fromStatus: (process.env.JIRA_REOPEN_FROM_STATUS || 'Completed').trim(),
+    reopenSteps: parseCsv(process.env.JIRA_REOPEN_TRANSITIONS, ['On Hold']),
+    restoreSteps: parseCsv(process.env.JIRA_RESTORE_TRANSITIONS, ['New', 'In Progress', 'Completed']),
+  };
+}
+
+async function canLogWork(jiraClient, issueKey) {
+  const response = await retry(
+    () => jiraClient.get(`${getJiraApiBasePath()}/mypermissions`, {
+      params: { issueKey, permissions: 'WORK_ON_ISSUES' },
+    }),
+    3,
+    `Work-permission check for ${issueKey}`,
+  );
+  const permission = response.data && response.data.permissions && response.data.permissions.WORK_ON_ISSUES;
+  return Boolean(permission && permission.havePermission);
+}
+
+async function getIssueStatusAndAssignee(jiraClient, issueKey) {
+  const response = await retry(
+    () => jiraClient.get(`${getJiraApiBasePath()}/issue/${encodeURIComponent(issueKey)}`, {
+      params: { fields: 'status,assignee' },
+    }),
+    3,
+    `Status lookup for ${issueKey}`,
+  );
+  const fields = response.data.fields || {};
+  return {
+    status: (fields.status && fields.status.name) || '',
+    assignee: fields.assignee || null,
+  };
+}
+
+// Moves the issue through the workflow transition whose target status (or name) matches.
+async function transitionIssueTo(jiraClient, issueKey, targetName) {
+  const base = `${getJiraApiBasePath()}/issue/${encodeURIComponent(issueKey)}/transitions`;
+  const response = await retry(() => jiraClient.get(base), 3, `Transition lookup for ${issueKey}`);
+  const wanted = targetName.toLowerCase();
+  const available = response.data.transitions || [];
+  const transition = available.find((item) => (
+    ((item.to && item.to.name) || '').toLowerCase() === wanted || (item.name || '').toLowerCase() === wanted
+  ));
+
+  if (!transition) {
+    const names = available.map((item) => (item.to && item.to.name) || item.name).join(', ') || 'none';
+    throw new Error(`No transition to "${targetName}" is available for ${issueKey} (available: ${names}).`);
+  }
+
+  await retry(
+    () => jiraClient.post(base, { transition: { id: transition.id } }),
+    3,
+    `Transition of ${issueKey} to ${targetName}`,
+  );
+}
+
+function createIssueReopener(jiraClient, enabled) {
+  const config = getReopenConfig();
+  const workable = new Set(); // known to accept worklogs as-is
+  const refused = new Set(); // not touched on purpose (wrong status / not ours)
+  const reopened = new Map(); // issueKey -> original status name, restored later
+  const reopener = {
+    currentUser: null,
+    reopened,
+
+    async ensureCanLogWork(issueKey) {
+      if (!enabled || workable.has(issueKey) || refused.has(issueKey) || reopened.has(issueKey)) {
+        return;
+      }
+
+      if (await canLogWork(jiraClient, issueKey)) {
+        workable.add(issueKey);
+        return;
+      }
+
+      const { status, assignee } = await getIssueStatusAndAssignee(jiraClient, issueKey);
+      if (status.toLowerCase() !== config.fromStatus.toLowerCase()) {
+        refused.add(issueKey);
+        console.warn(`  [REOPEN] ${issueKey} blocks worklogs but is "${status}", not "${config.fromStatus}"; leaving it alone.`);
+        return;
+      }
+
+      // Never change the status of a colleague's issue. Needs a known user AND a matching assignee.
+      if (!this.currentUser || !assignee || !isSameJiraUser(this.currentUser, assignee)) {
+        refused.add(issueKey);
+        console.warn(`  [REOPEN] ${issueKey} is "${status}" but not assigned to you; leaving it alone.`);
+        return;
+      }
+
+      console.log(`  [REOPEN] ${issueKey} is "${status}" and blocks worklogs; moving it to ${config.reopenSteps.join(' > ')} until the upload is done.`);
+      for (const step of config.reopenSteps) {
+        await transitionIssueTo(jiraClient, issueKey, step);
+        reopened.set(issueKey, status); // set after the first hop so a partial reopen is still restored
+      }
+      workable.add(issueKey);
+    },
+
+    async restoreAll() {
+      for (const [issueKey, originalStatus] of [...reopened]) {
+        try {
+          for (const step of config.restoreSteps) {
+            await transitionIssueTo(jiraClient, issueKey, step);
+          }
+          const { status } = await getIssueStatusAndAssignee(jiraClient, issueKey);
+          if (status.toLowerCase() === originalStatus.toLowerCase()) {
+            console.log(`  [RESTORED] ${issueKey} is back to "${status}".`);
+          } else {
+            console.error(`  [RESTORE-CHECK] ${issueKey} is "${status}", expected "${originalStatus}". Fix it by hand in Jira.`);
+          }
+        } catch (error) {
+          console.error(`  [RESTORE-FAILED] ${issueKey} was left open: ${getErrorMessage(error)}. Move it back to "${originalStatus}" by hand in Jira.`);
+        }
+        reopened.delete(issueKey);
+      }
+    },
+  };
+
+  return reopener;
+}
+
 async function uploadToJira(jiraClient, timesheet, options = {}) {
+  const enabled = options.autoReopen !== undefined ? Boolean(options.autoReopen) : isAutoReopenEnabled();
+  const reopener = createIssueReopener(jiraClient, enabled && !options.dryRun);
+
+  const onSignal = (signal) => {
+    console.error(`Received ${signal}; restoring reopened issues before exit...`);
+    reopener.restoreAll().finally(() => process.exit(130));
+  };
+  if (enabled && !options.dryRun) {
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+  }
+
+  try {
+    return await uploadEntriesToJira(jiraClient, timesheet, options, reopener);
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    await reopener.restoreAll();
+  }
+}
+
+async function uploadEntriesToJira(jiraClient, timesheet, options, reopener) {
   const results = [];
   const maxDailySeconds = getMaxDailySeconds();
   // Lazily-populated, per-date running total (seconds) of everything already logged in Jira for
@@ -1379,6 +1543,7 @@ async function uploadToJira(jiraClient, timesheet, options = {}) {
       console.warn(`Could not determine current Jira user (${getErrorMessage(error)}); worklog matching will not be author-scoped for this run.`);
     }
   }
+  reopener.currentUser = currentUser;
 
   for (const day of timesheet) {
     for (const entry of day.entries) {
@@ -1458,6 +1623,9 @@ async function uploadToJira(jiraClient, timesheet, options = {}) {
           });
           continue;
         }
+
+        // No-op unless JIRA_AUTO_REOPEN_COMPLETED is on and this issue blocks worklogs.
+        await reopener.ensureCanLogWork(issueKey);
 
         await retry(
           () => jiraClient.post(`${getJiraApiBasePath()}/issue/${encodeURIComponent(issueKey)}/worklog`, {
@@ -1722,6 +1890,7 @@ module.exports = {
   getWorklogTimezoneOffset,
   pushPastBusyIntervals,
   uploadToJira,
+  createIssueReopener,
 };
 
 if (require.main === module) {

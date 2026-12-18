@@ -49,6 +49,16 @@ equivalent to min=max=8).
 the target, not the target itself, and needs headroom over `_MAX_HOURS` or it will start
 skipping legitimate entries on days whose target lands close to or above the cap.
 
+### Worklogs on Completed issues (`JIRA_AUTO_REOPEN_COMPLETED`)
+
+Jira denies "Work On Issues" while an issue is `Completed`, so the upload fails with
+"you do not have the permission to associate a worklog to this issue". Set
+`JIRA_AUTO_REOPEN_COMPLETED=true` to let the script move such an issue
+`Completed -> On Hold`, log the work, then move it back `On Hold -> New -> In Progress -> Completed`.
+Only issues assigned to the account running the script are touched, once per run, and they are
+restored in a `finally` (also on Ctrl+C). Off by default. Status names are configurable with
+`JIRA_REOPEN_FROM_STATUS`, `JIRA_REOPEN_TRANSITIONS`, `JIRA_RESTORE_TRANSITIONS`.
+
 ### Daily hour cap (`TIMESHEET_MAX_DAILY_HOURS`)
 
 Before creating a *brand-new* worklog, the generator checks how much time **it has itself

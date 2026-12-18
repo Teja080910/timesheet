@@ -590,3 +590,104 @@ test('a comment-matching worklog authored by someone else is never mistaken for 
   assert.equal(posted.length, 1, 'must create its own worklog instead');
   assert.equal(results[0].status, 'uploaded');
 });
+
+// ---- Auto reopen of Completed issues (JIRA_AUTO_REOPEN_COMPLETED) ----
+
+// Fake Jira that mimics the PF Task workflow: Completed -> On Hold -> New -> In Progress -> Completed,
+// and refuses worklogs (400) while the issue is Completed.
+function makeWorkflowJira({ status = 'Completed', assigneeEmail = MOCK_JIRA_USER.emailAddress } = {}) {
+  const graph = {
+    Completed: ['Cancelled', 'On Hold'],
+    'On Hold': ['Cancelled', 'New'],
+    New: ['Cancelled', 'On Hold', 'In Progress'],
+    'In Progress': ['Cancelled', 'On Hold', 'Completed'],
+  };
+  const state = { status, history: [], worklogs: [] };
+  const client = {
+    get: withMockJiraUser((url) => {
+      if (url.includes('/mypermissions')) {
+        return Promise.resolve({ data: { permissions: { WORK_ON_ISSUES: { havePermission: state.status !== 'Completed' } } } });
+      }
+      if (url.includes('/transitions')) {
+        return Promise.resolve({
+          data: { transitions: (graph[state.status] || []).map((to, index) => ({ id: String(index), name: to, to: { name: to } })) },
+        });
+      }
+      if (/\/worklog$/.test(url)) {
+        return Promise.resolve({ data: { worklogs: [], total: 0, maxResults: 100 } });
+      }
+      return Promise.resolve({ data: { fields: { status: { name: state.status }, assignee: { emailAddress: assigneeEmail } } } });
+    }),
+    post: (url, body) => {
+      if (url.endsWith('/transitions')) {
+        const available = graph[state.status] || [];
+        const target = available[Number(body.transition.id)];
+        state.status = target;
+        state.history.push(target);
+        return Promise.resolve({ data: {} });
+      }
+      if (state.status === 'Completed') {
+        return Promise.reject(Object.assign(new Error('400'), {
+          response: { status: 400, statusText: 'Bad Request', data: { errorMessages: ['you do not have the permission to associate a worklog to this issue.'] } },
+        }));
+      }
+      state.worklogs.push({ url, statusWhenLogged: state.status });
+      return Promise.resolve({ data: {} });
+    },
+    put: () => Promise.reject(new Error('should not update')),
+  };
+  return { client, state };
+}
+
+const REOPEN_TIMESHEET = [{
+  date: '2026-12-15',
+  totalHours: 1,
+  meetingMinutes: 0,
+  entries: [{
+    date: '2026-12-15', ticketId: 'PF-21989', hours: 1, secondsSpent: 3600, durationMinutes: 60,
+    repos: [], commitHashes: [], commitMessages: [], commitHash: 'b588a9ec', commitMessage: 'PF-21989 work',
+    matchingKey: 'b588a9ec', startMinutes: 600, startedTimestamp: '2026-12-15T10:00:00.000+0000',
+  }],
+}];
+
+test('autoReopen moves a Completed issue to On Hold, logs work, then restores Completed', async () => {
+  const { client, state } = makeWorkflowJira();
+  const results = await uploadToJira(client, REOPEN_TIMESHEET, { dryRun: false, autoReopen: true });
+
+  assert.equal(results[0].status, 'uploaded');
+  assert.equal(state.worklogs.length, 1);
+  assert.equal(state.worklogs[0].statusWhenLogged, 'On Hold');
+  assert.deepEqual(state.history, ['On Hold', 'New', 'In Progress', 'Completed']);
+  assert.equal(state.status, 'Completed');
+});
+
+test('autoReopen off: Completed issue is left alone and the worklog fails as before', async () => {
+  const { client, state } = makeWorkflowJira();
+  const results = await uploadToJira(client, REOPEN_TIMESHEET, { dryRun: false, autoReopen: false });
+
+  assert.equal(results[0].status, 'failed');
+  assert.deepEqual(state.history, []);
+  assert.equal(state.status, 'Completed');
+});
+
+test('autoReopen never touches a Completed issue assigned to someone else', async () => {
+  const { client, state } = makeWorkflowJira({ assigneeEmail: 'colleague@example.com' });
+  const results = await uploadToJira(client, REOPEN_TIMESHEET, { dryRun: false, autoReopen: true });
+
+  assert.equal(results[0].status, 'failed');
+  assert.deepEqual(state.history, []);
+  assert.equal(state.status, 'Completed');
+});
+
+test('autoReopen restores the issue even when the worklog upload fails after reopening', async () => {
+  const { client, state } = makeWorkflowJira();
+  const realPost = client.post;
+  client.post = (url, body) => (url.endsWith('/worklog')
+    ? Promise.reject(Object.assign(new Error('boom'), { response: { status: 500, statusText: 'Server Error', data: 'x' } }))
+    : realPost(url, body));
+
+  const results = await uploadToJira(client, REOPEN_TIMESHEET, { dryRun: false, autoReopen: true });
+
+  assert.equal(results[0].status, 'failed');
+  assert.equal(state.status, 'Completed');
+});
